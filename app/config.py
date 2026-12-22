@@ -12,7 +12,7 @@ import os
 import shutil
 
 APP_NAME = "PixelDesk"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 APP_AUTHOR = "Artur (artur0vi4)"
 APP_URL = "https://github.com/artur0vi4/PixelDesk"
 
@@ -40,10 +40,11 @@ def _migrate_legacy() -> None:
         pass
 
 DEFAULTS: dict = {
-    "theme": {"palette": "pixel_blue", "dark": True},
+    "theme": {"palette": "pixel_blue", "dark": True, "style": "aurora"},
     "widgets": {
         "clock":    {"enabled": True, "x": None, "y": None, "w": 330, "h": 150,
-                     "scale": 1.0, "on_top": True, "opacity": 0.96},
+                     "scale": 1.0, "on_top": True, "opacity": 0.96,
+                     "show_seconds": False},
         "clock_analog": {"enabled": True, "x": None, "y": None, "w": 200, "h": 200,
                          "scale": 1.0, "on_top": True, "opacity": 0.96},
         "date":     {"enabled": True, "x": None, "y": None, "w": 340, "h": 112,
@@ -60,6 +61,10 @@ DEFAULTS: dict = {
     "ui": {"lang": "auto"},   # 'auto' | 'ru' | 'en'
     "autostart": False,
     "hidden_all": False,
+    # Общая прозрачность всех виджетов (None — у каждого своя, как в widgets)
+    "opacity_all": None,
+    # Привязка при перетаскивании/растягивании: сетка (шаг, px) + края виджетов
+    "snap": {"enabled": True, "step": 20},
     # Профили расстановки: {"Работа": {"clock": {"x":.., "y":.., ...}, ...}}
     "layouts": {},
     # Снимок расстановки до последнего применения профиля («Вернуть как было»)

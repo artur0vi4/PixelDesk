@@ -5,10 +5,12 @@ import os
 import threading
 from datetime import datetime
 
-from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics,
+                           QLinearGradient, QPainter, QPainterPath, QPen)
 from PySide6.QtWidgets import QInputDialog
 
+from . import icons
 from .base import PixelWidget
 from .. import config, theme
 from .. import i18n
@@ -28,6 +30,7 @@ class WeatherWidget(PixelWidget):
         self.setMinimumSize(280, 430)
         self.data: dict | None = None
         self.status = i18n.t("wx_locating")
+        self._online = True
         self._last_ok: str | None = None   # время последних удачных данных
         self._sig = _Sig()
         self._sig.got.connect(self._on_data)
@@ -95,6 +98,7 @@ class WeatherWidget(PixelWidget):
             return
         if payload.get("ok"):
             self.data = payload["data"]
+            self._online = True
             geo = self.data["geo"]
             if not (wc.get("manual") and wc.get("lat") is not None):
                 wc["city"], wc["lat"], wc["lon"] = geo["city"], geo["lat"], geo["lon"]
@@ -103,6 +107,7 @@ class WeatherWidget(PixelWidget):
             self._last_ok = datetime.now().strftime("%H:%M")
             self.status = i18n.t("wx_updated", time=self._last_ok, src=src) + note
         else:
+            self._online = False
             self.status = i18n.t("wx_offline")
             if self._last_ok:
                 self.status += " — " + i18n.t("wx_data_from", time=self._last_ok)
@@ -156,7 +161,9 @@ class WeatherWidget(PixelWidget):
         for val, name in (("auto", i18n.t("wx_src_auto")),
                           ("open-meteo", "Open-Meteo"),
                           ("yandex", i18n.t("wx_src_yandex"))):
-            act = m_src.addAction(self._ck(cur_src == val, name))
+            act = m_src.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(cur_src == val)
             act.setData(("src", val))
 
         a_key = menu.addAction(i18n.t("wx_key_menu"))
@@ -181,163 +188,303 @@ class WeatherWidget(PixelWidget):
     # ------------------------------------------------------------------ #
     #  Отрисовка
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _hour_is_day(d: dict, time_str: str) -> bool:
+        """День ли это по времени часа (для иконок почасового прогноза)."""
+        def minutes(val):
+            try:
+                parts = str(val).split(":")
+                return int(parts[0]) * 60 + int(parts[1])
+            except Exception:
+                return None
+        cur = minutes(time_str)
+        sr = minutes(d.get("sunrise"))
+        ss = minutes(d.get("sunset"))
+        if cur is None or sr is None or ss is None or sr == ss:
+            return True
+        if sr < ss:
+            return sr <= cur < ss
+        return cur >= sr or cur < ss   # белые ночи / полярный день
+
+    @staticmethod
+    def _divider(p: QPainter, y: float, x1: float, x2: float) -> None:
+        """Тонкая линия-разделитель, растворяющаяся к краям."""
+        g = QLinearGradient(x1, 0, x2, 0)
+        g.setColorAt(0.0, theme.rgba("outline", 0.0))
+        g.setColorAt(0.5, theme.rgba("outline", 0.26))
+        g.setColorAt(1.0, theme.rgba("outline", 0.0))
+        p.setPen(QPen(QBrush(g), 1.0))
+        p.drawLine(QPointF(x1, y), QPointF(x2, y))
+
     def paint_content(self, p: QPainter) -> None:
         area = QRectF(self.rect()).adjusted(
             self.pad(), self.pad() * 0.8, -self.pad(), -self.pad() * 0.8)
         s = self.s
-        outline = QColor(theme.C("outline"))
-        outline.setAlpha(70)
+        # если карточку сжали по высоте, аккуратно ужимаем весь макет,
+        # чтобы почасовой и дневной прогнозы не обрезались
+        if area.height() < 535.0 * s:
+            s = max(0.5 * self.s, area.height() / 535.0)
+        L, R, T, B = area.left(), area.right(), area.top(), area.bottom()
+        W = area.width()
 
         if not self.data:
-            self._text(p, area, Qt.AlignCenter, self.status or i18n.t("wx_loading"),
+            ico_s = min(64 * s, W * 0.3)
+            icons.draw_weather(p, QRectF(area.center().x() - ico_s / 2,
+                                         area.center().y() - ico_s - 8 * s,
+                                         ico_s, ico_s), 3, True)
+            self._text(p, QRectF(L, area.center().y() + 4 * s, W, 24 * s),
+                       Qt.AlignCenter, self.status or i18n.t("wx_loading"),
                        theme.C("on_surface_variant"), self.f(15 * s))
             return
 
         d = self.data
         cur = d["cur"]
-        cond_txt, cond_ico = weather_api.wmo(cur["code"], cur["is_day"])
+        hours = (d.get("hours") or [])[:8]
+        days = d.get("days") or []
+        primary = QColor(theme.C("primary"))
+        dark = theme.is_dark()
+        cool = QColor("#74B9FF" if dark else "#3F8FE0")
+        warm = QColor("#FFB86B" if dark else "#E8932B")
 
-        # ---- город ----
+        # ---- город с меткой -------------------------------------------- #
+        pin_w = 14 * s
+        icons.draw_pin(p, QRectF(L, T + (20 * s - pin_w) / 2, pin_w, pin_w),
+                       theme.rgba("primary", 0.95), theme.qc("surface"))
         city = (self.app_cfg["weather"].get("city")
                 or (d.get("geo") or {}).get("city") or "—")
         f_city = self.f(15 * s, QFont.DemiBold)
-        self._text(p, QRectF(area.left(), area.top(),
-                             area.width() - 30 * s, 20 * s),
+        city_x = L + pin_w + 6 * s
+        self._text(p, QRectF(city_x, T, R - city_x, 20 * s),
                    Qt.AlignLeft | Qt.AlignVCenter,
-                   self._elide(city, f_city, area.width() - 30 * s),
+                   self._elide(city, f_city, R - city_x),
                    theme.C("on_surface_variant"), f_city)
 
-        # ---- крупная температура + эмодзи ----
-        temp_h = area.height() * 0.265
+        # ---- главный блок: крупная температура + иконка ---------------- #
+        hero_top = T + 26 * s
+        hero_h = 116 * s
+        ico_side = 112 * s
+        icons.draw_weather(p, QRectF(R - ico_side, hero_top + 2 * s,
+                                     ico_side, ico_side),
+                           cur["code"], bool(cur.get("is_day", True)))
         temp_txt = f"{cur['temp']}°"
-        f_temp = self.f(temp_h * 0.78, QFont.Light)
-        while QFontMetrics(f_temp).horizontalAdvance(temp_txt) > area.width() * 0.55 \
-                or QFontMetrics(f_temp).height() > temp_h * 1.02:
-            if f_temp.pixelSize() <= 8:
-                break
-            f_temp = QFont(f_temp)
-            f_temp.setPixelSize(max(8, int(f_temp.pixelSize() * 0.94)))
-        self._text(p, QRectF(area.left(), area.top() + 20 * s,
-                             area.width() * 0.6, temp_h),
+        size = hero_h * 1.0
+        f_temp = self.f(size, QFont.Light)
+        while size > 12 and (
+                QFontMetrics(f_temp).horizontalAdvance(temp_txt) > W * 0.60
+                or QFontMetrics(f_temp).height() > hero_h * 1.15):
+            size *= 0.94
+            f_temp = self.f(size, QFont.Light)
+        self._text(p, QRectF(L, hero_top, W * 0.62, hero_h),
                    Qt.AlignLeft | Qt.AlignVCenter, temp_txt,
                    theme.C("on_surface"), f_temp)
 
-        f_emoji = self.f(temp_h * 0.62, QFont.Normal)
-        self._text(p, QRectF(area.right() - area.width() * 0.35,
-                             area.top() + 18 * s, area.width() * 0.35, temp_h),
-                   Qt.AlignRight | Qt.AlignVCenter, cond_ico,
-                   theme.C("on_surface"), f_emoji)
-
-        # ---- описание погоды ----
-        y = area.top() + 20 * s + temp_h
-        f_cond = self.f(15 * s, QFont.Normal)
-        self._text(p, QRectF(area.left(), y, area.width(), 19 * s),
-                   Qt.AlignLeft | Qt.AlignVCenter,
-                   self._elide(cond_txt, f_cond, area.width()),
-                   theme.C("on_surface_variant"), f_cond)
-        y += 24 * s
-
-        # ---- сетка деталей 3 x 2 ----
-        details = [
-            (i18n.t("lbl_feels"), f"{cur['feels']}°"),
-            (i18n.t("lbl_wind"),
-             f"{cur['wind']} {i18n.t('unit_ms')} {weather_api.wind_dir(cur['wdir'])}".strip()),
-            (i18n.t("lbl_hum"), f"{cur['hum']}%" if cur["hum"] is not None else "—"),
-            (i18n.t("lbl_pres"), f"{cur['pres']} {i18n.t('unit_mm')}"),
-            (i18n.t("lbl_uv"), str(d["uv"]) if d["uv"] is not None else "—"),
-            (i18n.t("lbl_cloud"), f"{cur['cloud']}%" if cur["cloud"] is not None else "—"),
-        ]
-        col_w = area.width() / 3.0
-        row_h = 38 * s
-        f_lab = self.f(10.5 * s, QFont.Normal)
-        f_val = self.f(14.5 * s, QFont.DemiBold)
-        for i, (lab, val) in enumerate(details):
-            cx = area.left() + (i % 3) * col_w
-            cy = y + (i // 3) * row_h
-            self._text(p, QRectF(cx, cy, col_w - 6 * s, 13 * s),
-                       Qt.AlignLeft | Qt.AlignVCenter, lab,
-                       theme.C("on_surface_variant"), f_lab)
-            self._text(p, QRectF(cx, cy + 14 * s, col_w - 6 * s, 18 * s),
-                       Qt.AlignLeft | Qt.AlignVCenter,
-                       self._elide(val, f_val, col_w - 6 * s),
-                       theme.C("on_surface"), f_val)
-        y += row_h * 2 + 6 * s
-
-        # ---- восход / закат ----
-        f_sun = self.f(13 * s, QFont.Normal)
-        self._text(p, QRectF(area.left(), y, area.width(), 17 * s),
-                   Qt.AlignLeft | Qt.AlignVCenter,
-                   f"↑ {d['sunrise']}    ↓ {d['sunset']}",
-                   theme.C("on_surface_variant"), f_sun)
-        y += 22 * s
-
-        p.setPen(outline)
-        p.drawLine(int(area.left()), int(y), int(area.right()), int(y))
-        y += 6 * s
-
-        # ---- по часам ----
-        hours = d["hours"][:8]
+        # ---- по часам: время, иконки, линейный график температуры, осадки -- #
+        WeatherWidget._divider(p, T + 152 * s, L, R)
+        hy = T + 160 * s
         n = max(1, len(hours))
-        hcol_w = area.width() / n
-        block_h = min(84 * s, max(60 * s, (area.bottom() - y) * 0.34))
-        f_h1 = self.f(10 * s, QFont.Normal)
-        f_h2 = self.f(15 * s, QFont.Normal)
-        f_h3 = self.f(11.5 * s, QFont.DemiBold)
-        f_h4 = self.f(9 * s, QFont.Normal)
-        primary = QColor(theme.C("primary"))
+        hcol_w = W / n
+        time_px = max(9.5, min(13.0 * s, hcol_w * 0.34))
+        f_time = self.f(time_px, QFont.DemiBold)
         for i, h in enumerate(hours):
-            cx = area.left() + i * hcol_w
-            _, ico = weather_api.wmo(h["code"], True)
-            self._text(p, QRectF(cx, y, hcol_w, 12 * s),
-                       Qt.AlignCenter, h["time"][:2],
-                       theme.C("on_surface_variant"), f_h1)
-            self._text(p, QRectF(cx, y + 13 * s, hcol_w, 22 * s),
-                       Qt.AlignCenter, ico, theme.C("on_surface"), f_h2)
-            self._text(p, QRectF(cx, y + 36 * s, hcol_w, 15 * s),
-                       Qt.AlignCenter, f"{h['temp']}°",
-                       theme.C("on_surface"), f_h3)
-            if h["pop"] and h["pop"] >= 5:
-                self._text(p, QRectF(cx, y + 52 * s, hcol_w, 11 * s),
-                           Qt.AlignCenter, f"{h['pop']}%", primary, f_h4)
-        y += block_h
+            cx0 = L + i * hcol_w
+            self._text(p, QRectF(cx0, hy, hcol_w, 20 * s), Qt.AlignCenter,
+                       str(h["time"])[:2], theme.C("on_surface"), f_time)
+            ico_s = 32 * s
+            icons.draw_weather(
+                p, QRectF(cx0 + (hcol_w - ico_s) / 2, hy + 24 * s,
+                          ico_s, ico_s),
+                h["code"], self._hour_is_day(d, h["time"]))
 
-        p.setPen(outline)
-        p.drawLine(int(area.left()), int(y), int(area.right()), int(y))
-        y += 5 * s
+        if hours:
+            temps = [int(h["temp"]) for h in hours]
+            t_lo, t_hi = min(temps), max(temps)
+            span_t = max(1, t_hi - t_lo)
+            chart_top = hy + 62 * s
+            chart_bot = hy + 127 * s
+            plot_top = chart_top + 17 * s
+            pts = []
+            for i, t in enumerate(temps):
+                frac = 0.5 if t_hi == t_lo else (t - t_lo) / span_t
+                pts.append(QPointF(L + (i + 0.5) * hcol_w,
+                                   chart_bot - frac * (chart_bot - plot_top)))
+            path = QPainterPath(pts[0])
+            for i in range(1, n):
+                p0, p1 = pts[i - 1], pts[i]
+                dx = (p1.x() - p0.x()) * 0.5
+                path.cubicTo(QPointF(p0.x() + dx, p0.y()),
+                             QPointF(p1.x() - dx, p1.y()), p1)
+            if n > 1:
+                fill = QPainterPath(path)
+                fill.lineTo(pts[-1].x(), chart_bot)
+                fill.lineTo(pts[0].x(), chart_bot)
+                fill.closeSubpath()
+                g = QLinearGradient(0, plot_top - 17 * s, 0, chart_bot)
+                c1 = QColor(primary)
+                c1.setAlphaF(0.26 if dark else 0.20)
+                c2 = QColor(primary)
+                c2.setAlphaF(0.02)
+                g.setColorAt(0.0, c1)
+                g.setColorAt(1.0, c2)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(g))
+                p.drawPath(fill)
+            # пунктирная базовая линия
+            grid_pen = QPen(theme.rgba("outline", 0.24), 1.0)
+            grid_pen.setDashPattern([2.0, 4.0])
+            p.setPen(grid_pen)
+            p.drawLine(QPointF(L + 4 * s, chart_bot),
+                       QPointF(R - 4 * s, chart_bot))
+            # линия температуры
+            if n > 1:
+                line_pen = QPen(primary, max(1.8, 2.2 * s))
+                line_pen.setCapStyle(Qt.RoundCap)
+                line_pen.setJoinStyle(Qt.RoundJoin)
+                p.setPen(line_pen)
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(path)
+            # точки и подписи температур (без выделения текущего часа)
+            f_pt = self.f(max(9.5, min(12.0 * s, hcol_w * 0.31)),
+                          QFont.DemiBold)
+            r_dot = max(2.2, 2.8 * s)
+            for i, pt in enumerate(pts):
+                p.setPen(Qt.NoPen)
+                p.setBrush(primary)
+                p.drawEllipse(pt, r_dot, r_dot)
+                self._text(p, QRectF(pt.x() - hcol_w / 2, pt.y() - 17 * s,
+                                     hcol_w, 14 * s),
+                           Qt.AlignHCenter | Qt.AlignBottom, f"{temps[i]}°",
+                           theme.C("on_surface"), f_pt)
+            # осадки под графиком
+            f_pop = self.f(max(9.0, min(11.0 * s, hcol_w * 0.28)),
+                           QFont.DemiBold)
+            for i, h in enumerate(hours):
+                if h.get("pop") and h["pop"] >= 5:
+                    self._text(p, QRectF(L + i * hcol_w, hy + 131 * s,
+                                         hcol_w, 13 * s),
+                               Qt.AlignCenter, f"{h['pop']}%",
+                               theme.rgba("primary", 0.92), f_pop)
 
-        # ---- на 5 дней ----
-        days = d["days"]
+        # ---- на 5 дней: те же колонки, что и по часам ------------------- #
+        WeatherWidget._divider(p, T + 316 * s, L, R)
+        dy = T + 323 * s
         if days:
-            row_h = max(17 * s, (area.bottom() - y - 16 * s) / len(days))
-            f_d1 = self.f(12 * s, QFont.Normal)
-            f_d2 = self.f(13 * s, QFont.Normal)
-            f_d3 = self.f(10 * s, QFont.Normal)
-            f_d4 = self.f(12 * s, QFont.DemiBold)
+            dn = len(days)
+            dcol_w = W / dn
+            avail = max(10.0, (B - 16 * s) - dy)
+            day_px = max(9.5, min(12.5 * s, dcol_w * 0.27))
+            f_day = self.f(day_px, QFont.DemiBold)
             for i, day in enumerate(days):
-                ry = y + i * row_h
-                if ry + row_h > area.bottom() - 14 * s:
-                    break
-                _, ico = weather_api.wmo(day["code"], True)
-                self._text(p, QRectF(area.left(), ry, area.width() * 0.28, row_h),
-                           Qt.AlignLeft | Qt.AlignVCenter, day["label"],
-                           theme.C("on_surface"), f_d1)
-                self._text(p, QRectF(area.left() + area.width() * 0.28, ry,
-                                     area.width() * 0.12, row_h),
-                           Qt.AlignCenter, ico, theme.C("on_surface"), f_d2)
-                if day["pop"] and day["pop"] >= 5:
-                    self._text(p, QRectF(area.right() - 84 * s, ry, 26 * s, row_h),
-                               Qt.AlignRight | Qt.AlignVCenter, f"{day['pop']}%",
-                               primary, f_d3)
-                temps = f"{day['min']}° / {day['max']}°"
-                self._text(p, QRectF(area.right() - 56 * s, ry, 56 * s, row_h),
-                           Qt.AlignRight | Qt.AlignVCenter, temps,
-                           theme.C("on_surface"), f_d4)
+                cx0 = L + i * dcol_w
+                self._text(p, QRectF(cx0, dy, dcol_w, 20 * s), Qt.AlignCenter,
+                           str(day["label"]), theme.C("on_surface"), f_day)
+                ico_s = 32 * s
+                icons.draw_weather(
+                    p, QRectF(cx0 + (dcol_w - ico_s) / 2, dy + 24 * s,
+                              ico_s, ico_s),
+                    day["code"], True)
 
-        # ---- статус ----
+            # график: линии максимума (тёплая) и минимума (холодная)
+            highs = [int(x["max"]) for x in days]
+            lows = [int(x["min"]) for x in days]
+            all_lo = min(lows)
+            all_hi = max(highs)
+            span = max(1, all_hi - all_lo)
+            chart_top = dy + 62 * s
+            plot_top = chart_top + 17 * s
+            plot_bot = dy + max(40 * s, min(170 * s, avail - 38 * s))
+            xs_d = [L + (i + 0.5) * dcol_w for i in range(dn)]
+
+            def y_of(val: float) -> float:
+                if all_hi == all_lo:
+                    return (plot_top + plot_bot) / 2.0
+                return plot_bot - (val - all_lo) / span * (plot_bot - plot_top)
+
+            hi_pts = [QPointF(xs_d[i], y_of(highs[i])) for i in range(dn)]
+            lo_pts = [QPointF(xs_d[i], y_of(lows[i])) for i in range(dn)]
+
+            def smooth(pts_list) -> QPainterPath:
+                path_ = QPainterPath(pts_list[0])
+                for k in range(1, len(pts_list)):
+                    a, b = pts_list[k - 1], pts_list[k]
+                    dx = (b.x() - a.x()) * 0.5
+                    path_.cubicTo(QPointF(a.x() + dx, a.y()),
+                                  QPointF(b.x() - dx, b.y()), b)
+                return path_
+
+            hi_path = smooth(hi_pts)
+            lo_path = smooth(lo_pts)
+            if dn > 1:
+                # полупрозрачная «лента» между максимумом и минимумом
+                band = QPainterPath(hi_path)
+                band.lineTo(lo_pts[-1])
+                rev = list(reversed(lo_pts))
+                for k in range(1, len(rev)):
+                    a, b = rev[k - 1], rev[k]
+                    dx = (b.x() - a.x()) * 0.5
+                    band.cubicTo(QPointF(a.x() + dx, a.y()),
+                                 QPointF(b.x() - dx, b.y()), b)
+                band.closeSubpath()
+                g = QLinearGradient(0, plot_top, 0, plot_bot)
+                g.setColorAt(0.0, theme.rgba("primary", 0.16 if dark else 0.12))
+                g.setColorAt(1.0, theme.rgba("primary", 0.05 if dark else 0.04))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(g))
+                p.drawPath(band)
+            # пунктирная базовая линия
+            grid_pen = QPen(theme.rgba("outline", 0.24), 1.0)
+            grid_pen.setDashPattern([2.0, 4.0])
+            p.setPen(grid_pen)
+            p.drawLine(QPointF(L + 4 * s, plot_bot),
+                       QPointF(R - 4 * s, plot_bot))
+            # линии максимума и минимума
+            if dn > 1:
+                for path_, col in ((lo_path, cool), (hi_path, warm)):
+                    pen = QPen(col, max(1.6, 2.0 * s))
+                    pen.setCapStyle(Qt.RoundCap)
+                    pen.setJoinStyle(Qt.RoundJoin)
+                    p.setPen(pen)
+                    p.setBrush(Qt.NoBrush)
+                    p.drawPath(path_)
+            f_max = self.f(max(10.0, min(13.0 * s, dcol_w * 0.28)),
+                           QFont.DemiBold)
+            f_min = self.f(max(9.5, min(12.0 * s, dcol_w * 0.26)),
+                           QFont.Medium)
+            r_dot = max(2.2, 2.8 * s)
+            for i in range(dn):
+                hp, lp = hi_pts[i], lo_pts[i]
+                p.setPen(Qt.NoPen)
+                p.setBrush(warm)
+                p.drawEllipse(hp, r_dot, r_dot)
+                p.setBrush(cool)
+                p.drawEllipse(lp, r_dot * 0.9, r_dot * 0.9)
+                self._text(p, QRectF(hp.x() - dcol_w / 2, hp.y() - 17 * s,
+                                     dcol_w, 14 * s),
+                           Qt.AlignHCenter | Qt.AlignBottom,
+                           f"{highs[i]}°", theme.C("on_surface"), f_max)
+                self._text(p, QRectF(lp.x() - dcol_w / 2, lp.y() + 2 * s,
+                                     dcol_w, 15 * s),
+                           Qt.AlignHCenter | Qt.AlignTop,
+                           f"{lows[i]}°",
+                           theme.rgba("on_surface_variant", 0.95), f_min)
+            # осадки под графиком
+            f_pop = self.f(max(9.0, min(11.0 * s, dcol_w * 0.26)),
+                           QFont.DemiBold)
+            for i, day in enumerate(days):
+                if day.get("pop") and day["pop"] >= 5:
+                    self._text(p, QRectF(L + i * dcol_w, plot_bot + 22 * s,
+                                         dcol_w, 14 * s),
+                               Qt.AlignCenter, f"{day['pop']}%",
+                               theme.rgba("primary", 0.92), f_pop)
+
+        # ---- статус ------------------------------------------------------ #
         f_st = self.f(9.5 * s, QFont.Normal)
-        st_col = QColor(theme.C("on_surface_variant"))
-        st_col.setAlpha(190)
-        self._text(p, QRectF(area.left(), area.bottom() - 13 * s, area.width(), 13 * s),
+        st_y = B - 13 * s
+        dot = 5.0 * s
+        p.setPen(Qt.NoPen)
+        p.setBrush(primary if self._online else QColor(theme.C("error")))
+        p.drawEllipse(QPointF(L + dot / 2, st_y + 6.5 * s), dot / 2, dot / 2)
+        st_col = theme.rgba("on_surface_variant", 0.72)
+        self._text(p, QRectF(L + dot + 6 * s, st_y, W - dot - 6 * s, 13 * s),
                    Qt.AlignLeft | Qt.AlignVCenter,
-                   self._elide(self.status, f_st, area.width()),
-                   st_col.name(), f_st)
+                   self._elide(self.status, f_st, W - dot - 6 * s),
+                   st_col, f_st)

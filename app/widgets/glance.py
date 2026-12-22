@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QFont, QFontMetrics, QPainter
 
 from .base import PixelWidget
@@ -77,9 +77,21 @@ class DateWidget(PixelWidget):
                    Qt.AlignLeft | Qt.AlignVCenter, line1,
                    theme.C("on_surface"), f1)
 
-        f2 = self.f(max(8.0, h1 * LINE2_RATIO), QFont.Normal)
+        # вторая строка: акцентная точка + приветствие
+        f2 = self.f(max(8.0, h1 * LINE2_RATIO), QFont.Medium)
+        fm2 = QFontMetrics(f2)
         y2 = area.top() + fm1.height() + GAP * h1
-        self._text(p, QRectF(area.left(), y2, area.width(),
-                             max(10.0, area.bottom() - y2 + 1)),
-                   Qt.AlignLeft | Qt.AlignTop, greeting(now.hour),
-                   theme.C("on_surface_variant"), f2)
+        line_h = fm2.height()
+        avail_w = area.width()
+        dot_r = max(2.0, f2.pixelSize() * 0.17)
+        text_x = min(avail_w, dot_r * 2 + f2.pixelSize() * 0.5)
+        if y2 + line_h <= area.bottom() + 2:
+            p.setPen(Qt.NoPen)
+            p.setBrush(theme.rgba("primary", 0.95))
+            p.drawEllipse(QPointF(area.left() + dot_r, y2 + line_h / 2),
+                          dot_r, dot_r)
+        greet = self._elide(greeting(now.hour), f2, max(10.0, avail_w - text_x))
+        self._text(p, QRectF(area.left() + text_x, y2,
+                             max(10.0, avail_w - text_x), line_h + 2),
+                   Qt.AlignLeft | Qt.AlignVCenter, greet,
+                   theme.rgba("on_surface_variant", 0.95), f2)

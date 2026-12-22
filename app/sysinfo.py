@@ -21,14 +21,42 @@ import psutil
 from PySide6.QtCore import QObject, QTimer, Signal
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+# PowerShell по умолчанию пишет в консольной кодировке (CP866 на русской
+# Windows). Просим UTF-8, чтобы вывод одинаково читался на любой системе
+# (в Python 3.15 кодировка по умолчанию — UTF-8).
+PS_UTF8 = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+
+
+def _decode(raw: bytes) -> str:
+    """Декодирует вывод внешней команды: UTF-8, затем OEM/ANSI кодировки."""
+    if not raw:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    text = ""
+    for enc in ("utf-8", "cp866"):
+        try:
+            text = raw.decode(enc)
+            break
+        except Exception:
+            continue
+    else:
+        try:
+            import locale
+            text = raw.decode(locale.getpreferredencoding(False),
+                              errors="replace")
+        except Exception:
+            text = raw.decode("utf-8", errors="replace")
+    return text.lstrip("\ufeff")
 
 
 def _run(cmd: list, timeout: float = 15):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout,
                            creationflags=CREATE_NO_WINDOW)
         if r.returncode == 0:
-            return r.stdout.strip()
+            out = _decode(r.stdout or b"").strip()
+            return out or None
     except Exception:
         pass
     return None
@@ -119,7 +147,7 @@ class SystemMonitor(QObject):
             return None
         out = _run([
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
-            "(Get-CimInstance -ClassName "
+            PS_UTF8 + "(Get-CimInstance -ClassName "
             "Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | "
             "Measure-Object -Property UtilizationPercentage -Sum).Sum",
         ], timeout=25)
@@ -147,9 +175,10 @@ class SystemMonitor(QObject):
             return res
         name_i = val_i = None
         for i, h in enumerate(rows[0]):
-            if h.strip().lower() == "name":
+            h = h.strip().strip("\ufeff").lower()
+            if h == "name":
                 name_i = i
-            elif h.strip().lower() == "value":
+            elif h == "value":
                 val_i = i
         if name_i is None or val_i is None:
             return res
@@ -179,7 +208,8 @@ class SystemMonitor(QObject):
             return None
         out = _run([
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
-            "(Get-CimInstance -Namespace " + namespace + " -ClassName Sensor "
+            PS_UTF8 + "(Get-CimInstance -Namespace " + namespace
+            + " -ClassName Sensor "
             "-Filter SensorType='Temperature' | Select-Object Name,Value | "
             "ConvertTo-Csv -NoTypeInformation)",
         ], timeout=15)
@@ -194,7 +224,7 @@ class SystemMonitor(QObject):
             return None
         out = _run([
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
-            "(Get-CimInstance -Namespace root/wmi -ClassName "
+            PS_UTF8 + "(Get-CimInstance -Namespace root/wmi -ClassName "
             "MSAcpi_ThermalZoneTemperature | Measure-Object -Property "
             "CurrentTemperature -Maximum).Maximum",
         ], timeout=15)

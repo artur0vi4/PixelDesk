@@ -18,10 +18,12 @@ from PySide6.QtWidgets import (QApplication, QInputDialog, QMenu, QMessageBox,
                                QSystemTrayIcon)
 
 from app import autostart, config, i18n, layout, theme
+from app.menu_style import MenuStyle, polish_menu
 from app.sysinfo import SystemMonitor
 from app.widgets import base as widgets_base
 from app.widgets.analog import AnalogClockWidget
 from app.widgets.base import PixelWidget
+from app.widgets.guides import clear_guides
 from app.widgets.calendar import CalendarWidget
 from app.widgets.clock import ClockWidget
 from app.widgets.glance import DateWidget
@@ -73,11 +75,31 @@ def make_app_icon() -> QIcon:
     return QIcon(pm)
 
 
+def make_palette_icon(pid: str) -> QIcon:
+    """Кружок-образец палитры для меню «Тема»: два цвета темы."""
+    mode = "dark" if theme.is_dark() else "light"
+    pal = (theme.PALETTES.get(pid) or {}).get(mode) or {}
+    pm = QPixmap(36, 36)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(pal.get("primary", "#888888")))
+    p.drawEllipse(3, 3, 30, 30)
+    p.setBrush(QColor(pal.get("container", "#222222")))
+    p.drawEllipse(15, 15, 19, 19)
+    p.setBrush(QColor(pal.get("secondary", "#aaaaaa")))
+    p.drawEllipse(19, 19, 11, 11)
+    p.end()
+    return QIcon(pm)
+
+
 def load_app_fonts() -> str | None:
-    """Регистрирует встроенный Google Roboto (Apache 2.0) из
+    """Регистрирует встроенный шрифт Manrope (SIL OFL) из
     app/resources/fonts. Работает и из исходников, и внутри
     PyInstaller-onefile (ресурсы распаковываются в _MEIPASS).
     Возвращает имя семейства, если оно доступно."""
+    fam: str | None = None
     try:
         from PySide6.QtGui import QFontDatabase
         base_dir = getattr(sys, "_MEIPASS", None) \
@@ -87,39 +109,44 @@ def load_app_fonts() -> str | None:
             for fn in sorted(os.listdir(fdir)):
                 if fn.lower().endswith(".ttf"):
                     QFontDatabase.addApplicationFont(os.path.join(fdir, fn))
-        if "Roboto" in QFontDatabase.families():
-            return "Roboto"
+        fams = set(QFontDatabase.families())
+        for cand in ("Manrope", "Segoe UI"):
+            if cand in fams:
+                fam = cand
+                break
     except Exception:
         config.log_error("Не удалось загрузить встроенные шрифты\n"
                          + traceback.format_exc())
-    return None
+    return fam
 
 
 def app_stylesheet() -> str:
     c = theme.C
+    sep = theme.mix("outline", "container", 0.62).name()
+    disabled = theme.mix("on_surface", "container", 0.55).name()
     return f"""
     QMenu {{
         background-color: {c("container")}; color: {c("on_surface")};
-        border: 1px solid {c("outline")}; border-radius: 10px; padding: 6px;
+        border: 1px solid {sep}; border-radius: 12px; padding: 6px;
     }}
     QMenu::item {{
-        padding: 7px 26px 7px 12px; border-radius: 7px; margin: 1px 4px;
+        padding: 8px 30px 8px 10px; border-radius: 8px; margin: 1px 4px;
         background: transparent;
     }}
     QMenu::item:selected {{
         background-color: {c("secondary_container")};
         color: {c("on_secondary_container")};
     }}
-    QMenu::separator {{ height: 1px; background: {c("outline")}; margin: 5px 10px; }}
-    QMenu::indicator {{ width: 0px; }}
-    QMenu::right-arrow {{ width: 0px; }}
+    QMenu::item:disabled {{ color: {disabled}; }}
+    QMenu::separator {{ height: 1px; background: {sep}; margin: 6px 12px; }}
     QDialog {{ background-color: {c("container")}; }}
     QDialog QLabel {{ color: {c("on_surface")}; background: transparent; }}
     QLineEdit {{
         background: {c("surface")}; color: {c("on_surface")};
-        border: 1px solid {c("outline")}; border-radius: 8px; padding: 6px 8px;
+        border: 1px solid {sep}; border-radius: 8px; padding: 6px 8px;
         selection-background-color: {c("primary")};
     }}
+    QLineEdit:focus {{ border: 1px solid {c("primary")}; }}
     QPushButton {{
         background: {c("secondary_container")}; color: {c("on_secondary_container")};
         border: none; border-radius: 8px; padding: 7px 16px;
@@ -214,6 +241,10 @@ class WidgetManager:
     def create_widget(self, key: str) -> PixelWidget:
         if key in self.widgets:
             return self.widgets[key]
+        # включили виджет при заданной общей прозрачности — берём её
+        common = self.cfg.get("opacity_all")
+        if common is not None:
+            self.cfg["widgets"][key]["opacity"] = float(common)
         if key == "system":
             w: PixelWidget = SystemWidget(self.cfg, self.monitor)
         else:
@@ -363,6 +394,38 @@ class WidgetManager:
         self.ensure_positions()
         self.apply_geometry()
 
+    def snap_all_to_grid(self) -> None:
+        """Ставит края всех включённых виджетов на узлы сетки привязки."""
+        sc = self.cfg.get("snap") or {}
+        try:
+            step = int(sc.get("step", layout.DEFAULT_SNAP_STEP)
+                       or layout.DEFAULT_SNAP_STEP)
+        except Exception:
+            step = layout.DEFAULT_SNAP_STEP
+        if step <= 1:
+            return
+        self._push_undo()
+        items = self.cfg["widgets"]
+        for key in WIDGET_ORDER:
+            wc = items[key]
+            if (not wc.get("enabled", True)
+                    or wc.get("x") is None or wc.get("y") is None):
+                continue
+            widget = self.widgets.get(key)
+            min_w = widget.minimumWidth() if widget is not None else 150
+            min_h = widget.minimumHeight() if widget is not None else 80
+            x, y, w, h = layout.snap_rect_to_grid(
+                int(wc["x"]), int(wc["y"]), int(wc["w"]), int(wc["h"]), step)
+            if w < min_w:          # не влезли в сетку — сохраняем правый край
+                x -= min_w - w
+                w = min_w
+            if h < min_h:
+                y -= min_h - h
+                h = min_h
+            wc["x"], wc["y"], wc["w"], wc["h"] = x, y, w, h
+        self.ensure_positions()
+        self.apply_geometry()
+
     def set_all_hidden(self, hidden: bool) -> None:
         self.cfg["hidden_all"] = bool(hidden)
         for w in self.widgets.values():
@@ -370,6 +433,20 @@ class WidgetManager:
                 w.hide()
             else:
                 w.show()
+        config.save(self.cfg)
+
+    def set_all_opacity(self, value: float) -> None:
+        """Общая прозрачность 0.15..1.0 сразу для всех виджетов.
+
+        Запоминается в opacity_all и применяется к новым/включённым позже
+        виджетам; индивидуальная настройка виджета её сбрасывает.
+        """
+        value = max(0.15, min(1.0, float(value)))
+        self.cfg["opacity_all"] = value
+        for key in WIDGET_ORDER:
+            self.cfg["widgets"][key]["opacity"] = value
+        for w in self.widgets.values():
+            w.update()
         config.save(self.cfg)
 
     def enable_widget(self, key: str, on: bool) -> None:
@@ -387,8 +464,11 @@ class WidgetManager:
 
     def apply_theme(self) -> None:
         t = self.cfg["theme"]
-        theme.apply(t.get("palette"), t.get("dark", True))
+        theme.apply(t.get("palette"), t.get("dark", True),
+                    t.get("style", theme.DEFAULT_STYLE))
         QApplication.instance().setStyleSheet(app_stylesheet())
+        if self.tray is not None:
+            self.tray.setIcon(make_app_icon())   # иконка трея в цвет темы
         for w in self.widgets.values():
             w.update()
 
@@ -469,6 +549,11 @@ def build_tray(app: QApplication, manager: WidgetManager) -> QSystemTrayIcon:
 
     def set_mode(dark: bool) -> None:
         manager.cfg["theme"]["dark"] = bool(dark)
+        config.save(manager.cfg)
+        manager.apply_theme()
+
+    def set_style(style_id: str) -> None:
+        manager.cfg["theme"]["style"] = style_id
         config.save(manager.cfg)
         manager.apply_theme()
 
@@ -559,21 +644,53 @@ def build_tray(app: QApplication, manager: WidgetManager) -> QSystemTrayIcon:
         manager.reset_layout()
         notify(i18n.t("lay_reset_done"))
 
+    # --- привязка к сетке и виджетам при перетаскивании ---
+    def toggle_snap() -> None:
+        sc = manager.cfg.setdefault("snap", {})
+        sc["enabled"] = not bool(sc.get("enabled", True))
+        config.save(manager.cfg)
+        clear_guides()
+
+    def set_snap_step(step: int) -> None:
+        sc = manager.cfg.setdefault("snap", {})
+        sc["step"] = int(step)
+        sc["enabled"] = True
+        config.save(manager.cfg)
+
+    def snap_all() -> None:
+        manager.snap_all_to_grid()
+        notify(i18n.t("snap_done"))
+
+    def checkable(target: QMenu, text: str, on: bool, data=None):
+        """Пункт-флажок: галочку рисует MenuStyle цветами темы."""
+        act = target.addAction(text)
+        act.setCheckable(True)
+        act.setChecked(bool(on))
+        if data is not None:
+            act.setData(data)
+        return act
+
     def rebuild() -> None:
         menu.clear()
         hidden = bool(manager.cfg.get("hidden_all"))
-        a_vis = menu.addAction(
-            ("✓  " if not hidden else "") +
-            i18n.t("show_all" if hidden else "hide_all"))
+        a_vis = menu.addAction(i18n.t("show_all" if hidden else "hide_all"))
         a_vis.triggered.connect(lambda: manager.set_all_hidden(not hidden))
 
         m_w = menu.addMenu(i18n.t("m_widgets"))
         for k in WIDGET_ORDER:
             on = k in manager.widgets
-            act = m_w.addAction(("✓  " if on else "     ")
-                                + i18n.t(WIDGET_TITLES[k]))
+            act = checkable(m_w, i18n.t(WIDGET_TITLES[k]), on, data=k)
             act.triggered.connect(
                 lambda checked, key=k: manager.enable_widget(key, key not in manager.widgets))
+
+        # --- общая прозрачность сразу для всех виджетов ---
+        m_all_op = menu.addMenu(i18n.t("opacity_all"))
+        cur_all = manager.cfg.get("opacity_all")
+        for pct in widgets_base.OPACITY_PRESETS:
+            on = cur_all is not None and abs(float(cur_all) * 100 - pct) < 3
+            act = checkable(m_all_op, f"{pct}%", on, data=pct)
+            act.triggered.connect(
+                lambda checked, p=pct: manager.set_all_opacity(p / 100.0))
 
         # --- расстановка: профили, выравнивание, сброс ---
         presets = manager.cfg.get("layouts")
@@ -595,6 +712,25 @@ def build_tray(app: QApplication, manager: WidgetManager) -> QSystemTrayIcon:
         a_arr.triggered.connect(arrange)
         a_rst = m_lay.addAction(i18n.t("lay_reset"))
         a_rst.triggered.connect(reset_layout)
+
+        # --- привязка: сетка + края других виджетов и экрана ---
+        sc = manager.cfg.get("snap") or {}
+        m_lay.addSeparator()
+        a_snap = checkable(m_lay, i18n.t("snap_grid"),
+                           sc.get("enabled", True))
+        a_snap.triggered.connect(toggle_snap)
+        m_step = m_lay.addMenu(i18n.t("snap_step"))
+        try:
+            cur_step = int(sc.get("step", layout.DEFAULT_SNAP_STEP)
+                           or layout.DEFAULT_SNAP_STEP)
+        except Exception:
+            cur_step = layout.DEFAULT_SNAP_STEP
+        for st in layout.SNAP_STEPS:
+            act = checkable(m_step, f"{st} px", cur_step == st, data=st)
+            act.triggered.connect(lambda checked, v=st: set_snap_step(v))
+        a_snapall = m_lay.addAction(i18n.t("snap_align_all"))
+        a_snapall.triggered.connect(snap_all)
+
         if presets:
             m_lay.addSeparator()
             m_del = m_lay.addMenu(i18n.t("lay_delete"))
@@ -607,17 +743,22 @@ def build_tray(app: QApplication, manager: WidgetManager) -> QSystemTrayIcon:
         m_t = menu.addMenu(i18n.t("m_theme"))
         for pid, pal in theme.PALETTES.items():
             on = manager.cfg["theme"].get("palette") == pid
-            act = m_t.addAction(("✓  " if on else "     ")
-                                + i18n.t(i18n.PAL_KEYS.get(pid, pid)))
+            act = checkable(m_t, i18n.t(i18n.PAL_KEYS.get(pid, pid)), on, data=pid)
+            act.setIcon(make_palette_icon(pid))
             act.triggered.connect(lambda checked, p=pid: set_palette(p))
         m_t.addSeparator()
         for dark, label in ((True, "th_dark"), (False, "th_light")):
             on = bool(manager.cfg["theme"].get("dark", True)) == dark
-            act = m_t.addAction(("✓  " if on else "     ") + i18n.t(label))
+            act = checkable(m_t, i18n.t(label), on, data=dark)
             act.triggered.connect(lambda checked, d=dark: set_mode(d))
+        m_style = m_t.addMenu(i18n.t("card_style"))
+        cur_style = manager.cfg["theme"].get("style", theme.DEFAULT_STYLE)
+        for sid, label in (("aurora", "style_aurora"),
+                           ("material", "style_material")):
+            act = checkable(m_style, i18n.t(label), cur_style == sid, data=sid)
+            act.triggered.connect(lambda checked, v=sid: set_style(v))
 
-        a_auto = menu.addAction(
-            ("✓  " if autostart.is_enabled() else "     ") + i18n.t("autostart"))
+        a_auto = checkable(menu, i18n.t("autostart"), autostart.is_enabled())
         a_auto.triggered.connect(toggle_autostart)
 
         a_wx = menu.addAction(i18n.t("refresh_wx"))
@@ -628,7 +769,7 @@ def build_tray(app: QApplication, manager: WidgetManager) -> QSystemTrayIcon:
         setting = (manager.cfg.get("ui") or {}).get("lang", "auto")
         for val, name in (("auto", i18n.t("lang_auto")),
                           ("ru", "Русский"), ("en", "English")):
-            act = m_l.addAction(("✓  " if setting == val else "     ") + name)
+            act = checkable(m_l, name, setting == val, data=val)
             act.triggered.connect(lambda checked, v=val: set_language(v))
 
         a_about = menu.addAction(i18n.t("about"))
@@ -637,8 +778,10 @@ def build_tray(app: QApplication, manager: WidgetManager) -> QSystemTrayIcon:
         menu.addSeparator()
         a_quit = menu.addAction(i18n.t("quit"))
         a_quit.triggered.connect(app.quit)
+        polish_menu(menu)
 
     menu.aboutToShow.connect(rebuild)
+    polish_menu(menu)
     tray.setContextMenu(menu)
     tray.menu_ref = menu   # держим ссылку на меню, иначе Python его удалит
     tray.setToolTip(f"{config.APP_NAME} {config.APP_VERSION}")
@@ -705,13 +848,16 @@ def build_app(argv=None):
 
     cfg = config.load()
     t = cfg.get("theme", {})
-    theme.apply(t.get("palette"), t.get("dark", True))
+    theme.apply(t.get("palette"), t.get("dark", True),
+                t.get("style", theme.DEFAULT_STYLE))
     # язык интерфейса: из настроек или по языку Windows
     i18n.init((cfg.get("ui") or {}).get("lang", "auto"))
+    # свой стиль меню (галочки/стрелки в цветах темы) + таблица стилей
+    app.setStyle(MenuStyle(app.style()))
     app.setStyleSheet(app_stylesheet())
 
-    # Google Roboto везде: виджеты, меню, диалоги. Если файлы не нашлись
-    # (например, ресурсы не попали в сборку) — системный шрифт по умолчанию.
+    # Manrope везде: виджеты, крупные цифры, меню и диалоги.
+    # Если файлы не нашлись (ресурсы не попали в сборку) — системный шрифт.
     fam = load_app_fonts()
     if fam:
         widgets_base.FONT_FAMILY = fam

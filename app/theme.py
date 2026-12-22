@@ -13,6 +13,8 @@
 """
 from __future__ import annotations
 
+from PySide6.QtGui import QColor
+
 PALETTES: dict = {
     "pixel_blue": {
         "name": "Синий Pixel",
@@ -132,6 +134,11 @@ PALETTES: dict = {
 
 DEFAULT_PALETTE = "pixel_blue"
 
+# Оформление карточек: "aurora" — цветное «стекло» с аврора-градиентом,
+# "material" — классическая однотонная карточка Material You.
+STYLES = ("aurora", "material")
+DEFAULT_STYLE = "aurora"
+
 
 class _Theme:
     """Текущая активная палитра. Виджеты читают цвета через C(key)."""
@@ -139,12 +146,16 @@ class _Theme:
     def __init__(self) -> None:
         self.palette_id: str = DEFAULT_PALETTE
         self.dark: bool = True
+        self.style: str = DEFAULT_STYLE
         self._colors: dict = PALETTES[DEFAULT_PALETTE]["dark"]
 
-    def apply(self, palette_id: str | None, dark: bool | None) -> None:
+    def apply(self, palette_id: str | None, dark: bool | None,
+              style: str | None = None) -> None:
         pid = palette_id if palette_id in PALETTES else DEFAULT_PALETTE
         self.palette_id = pid
         self.dark = bool(dark)
+        if style is not None:
+            self.style = style if style in STYLES else DEFAULT_STYLE
         self._colors = PALETTES[pid]["dark" if self.dark else "light"]
 
     def c(self, key: str) -> str:
@@ -154,10 +165,48 @@ class _Theme:
 THEME = _Theme()
 
 
-def apply(palette_id: str | None, dark: bool | None) -> None:
-    THEME.apply(palette_id, dark)
+def apply(palette_id: str | None, dark: bool | None,
+          style: str | None = None) -> None:
+    THEME.apply(palette_id, dark, style)
+
+
+def style() -> str:
+    """Текущий стиль карточек: 'aurora' или 'material'."""
+    return THEME.style
 
 
 def C(key: str) -> str:
     """Цвет активной темы по имени ключа."""
     return THEME.c(key)
+
+
+def is_dark() -> bool:
+    """Активна ли тёмная тема."""
+    return THEME.dark
+
+
+def mix(key_a: str, key_b: str, t: float) -> QColor:
+    """Смесь двух цветов темы: t=0 — key_a, t=1 — key_b."""
+    a, b = QColor(THEME.c(key_a)), QColor(THEME.c(key_b))
+    t = max(0.0, min(1.0, float(t)))
+    return QColor.fromRgbF(
+        a.redF() + (b.redF() - a.redF()) * t,
+        a.greenF() + (b.greenF() - a.greenF()) * t,
+        a.blueF() + (b.blueF() - a.blueF()) * t,
+        a.alphaF() + (b.alphaF() - a.alphaF()) * t,
+    )
+
+
+def rgba(key: str, alpha: float = 1.0, mix_with: str | None = None,
+         mix_t: float = 0.0) -> QColor:
+    """QColor темы: с подмешиванием другого цвета и прозрачностью 0..1."""
+    c = mix(key, mix_with, mix_t) if mix_with else QColor(THEME.c(key))
+    c.setAlphaF(max(0.0, min(1.0, float(alpha))))
+    return c
+
+
+def qc(key: str, alpha: float = 1.0) -> QColor:
+    """QColor темы с прозрачностью 0..1."""
+    c = QColor(THEME.c(key))
+    c.setAlphaF(max(0.0, min(1.0, float(alpha))))
+    return c

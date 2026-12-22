@@ -50,26 +50,35 @@ class CalendarWidget(PixelWidget):
         self._month = date.today().replace(day=1)
         self._prev_rect = QRect()
         self._next_rect = QRect()
+        self._hover: str | None = None
 
     # ------------------------------------------------------------------ #
     def _arrow_zone(self) -> float:
         return 30.0 * self.s
 
-    def _chevron(self, p: QPainter, rect: QRect, right: bool) -> None:
-        pen = QPen(QColor(theme.C("on_surface_variant")))
-        pen.setWidthF(max(1.6, 2.1 * self.s))
+    def _chevron(self, p: QPainter, rect: QRect, right: bool,
+                 hot: bool = False) -> None:
+        """Круглая кнопка-стрелка: мягкая подложка + шеврон."""
+        cx, cy = rect.center().x(), rect.center().y()
+        r = rect.width() * 0.44
+        p.setPen(Qt.NoPen)
+        p.setBrush(theme.rgba("primary", 0.20) if hot
+                   else theme.rgba("on_surface", 0.07))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        pen = QPen(QColor(theme.C("primary") if hot
+                          else theme.C("on_surface_variant")))
+        pen.setWidthF(max(1.6, 2.0 * self.s))
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
-        cx, cy = rect.center().x(), rect.center().y()
-        r = rect.width() * 0.20
+        k = rect.width() * 0.15
         if right:
-            pts = [QPointF(cx - r, cy - r * 1.6), QPointF(cx + r, cy),
-                   QPointF(cx - r, cy + r * 1.6)]
+            pts = [QPointF(cx - k * 0.8, cy - k), QPointF(cx + k * 0.6, cy),
+                   QPointF(cx - k * 0.8, cy + k)]
         else:
-            pts = [QPointF(cx + r, cy - r * 1.6), QPointF(cx - r, cy),
-                   QPointF(cx + r, cy + r * 1.6)]
+            pts = [QPointF(cx + k * 0.8, cy - k), QPointF(cx - k * 0.6, cy),
+                   QPointF(cx + k * 0.8, cy + k)]
         p.drawPolyline(pts)
 
     def paint_content(self, p: QPainter) -> None:
@@ -78,26 +87,41 @@ class CalendarWidget(PixelWidget):
         zone = self._arrow_zone()
         title_h = 30.0 * self.s
 
-        # --- заголовок «Октябрь 2026» + стрелки ---
-        title = f"{i18n.month_nom(self._month.month - 1)} {self._month.year}"
+        # --- заголовок «Октябрь 2026» (месяц — жирным, год — светлее) ---
+        month_txt = i18n.month_nom(self._month.month - 1)
+        year_txt = str(self._month.year)
         title_w = area.width() - 2.4 * zone
-        f_title = self.f(title_h * 0.96, QFont.Bold)
-        while f_title.pixelSize() > 9 and (
-                QFontMetrics(f_title).horizontalAdvance(title) > title_w
-                or QFontMetrics(f_title).height() > title_h):
-            f_title = QFont(f_title)
-            f_title.setPixelSize(f_title.pixelSize() - 1)
-        self._text(p, QRectF(area.left(), area.top(), title_w, title_h),
-                   Qt.AlignLeft | Qt.AlignVCenter, title,
-                   theme.C("on_surface"), f_title)
+        px = title_h * 0.96
+        while px > 9:
+            f_m = self.f(px, QFont.Bold)
+            f_y = self.f(px, QFont.Medium)
+            fm_m, fm_y = QFontMetrics(f_m), QFontMetrics(f_y)
+            gap = fm_m.horizontalAdvance(" ") * 0.7
+            total = fm_m.horizontalAdvance(month_txt) + gap + fm_y.horizontalAdvance(year_txt)
+            if total <= title_w and fm_m.height() <= title_h:
+                break
+            px -= 0.8
+        f_m = self.f(px, QFont.Bold)
+        f_y = self.f(px, QFont.Medium)
+        fm_m, fm_y = QFontMetrics(f_m), QFontMetrics(f_y)
+        gap = fm_m.horizontalAdvance(" ") * 0.9
+        self._text(p, QRectF(area.left(), area.top(),
+                             fm_m.horizontalAdvance(month_txt) + 2, title_h),
+                   Qt.AlignLeft | Qt.AlignVCenter, month_txt,
+                   theme.C("on_surface"), f_m)
+        x_year = area.left() + fm_m.horizontalAdvance(month_txt) + gap
+        self._text(p, QRectF(x_year, area.top(),
+                             fm_y.horizontalAdvance(year_txt) + 2, title_h),
+                   Qt.AlignLeft | Qt.AlignVCenter, year_txt,
+                   theme.rgba("on_surface_variant", 0.78), f_y)
 
         cy = area.top() + title_h / 2
-        self._prev_rect = QRect(int(area.right() - 2 * zone - 6 * self.s),
+        self._prev_rect = QRect(int(area.right() - 2 * zone - 4 * self.s),
                                 int(cy - zone / 2), int(zone), int(zone))
         self._next_rect = QRect(int(area.right() - zone),
                                 int(cy - zone / 2), int(zone), int(zone))
-        self._chevron(p, self._prev_rect, right=False)
-        self._chevron(p, self._next_rect, right=True)
+        self._chevron(p, self._prev_rect, right=False, hot=self._hover == "prev")
+        self._chevron(p, self._next_rect, right=True, hot=self._hover == "next")
 
         # --- шапка дней недели ---
         wy = area.top() + title_h + 6 * self.s
@@ -106,7 +130,8 @@ class CalendarWidget(PixelWidget):
         f_head = self.f(11 * self.s, QFont.DemiBold)
         for i in range(7):
             wd = i18n.wd_short(i)
-            color = theme.C("error") if i >= 5 else theme.C("on_surface_variant")
+            color = (theme.rgba("error", 0.92) if i >= 5
+                     else theme.rgba("on_surface_variant", 0.85))
             self._text(p, QRectF(area.left() + i * cell_w, wy, cell_w, header_h),
                        Qt.AlignCenter, wd, color, f_head)
 
@@ -120,11 +145,12 @@ class CalendarWidget(PixelWidget):
         days_prev = calendar_mod.monthrange(prev_m.year, prev_m.month)[1]
         today = date.today()
 
-        f_day_px = max(9.0, min(13.0 * self.s, row_h * 0.44))
+        f_day_px = max(9.0, min(13.5 * self.s, row_h * 0.42))
         f_day = self.f(f_day_px, QFont.Normal)
+        f_day_m = self.f(f_day_px, QFont.Medium)
         f_day_b = self.f(f_day_px, QFont.Bold)
-        dim = QColor(theme.C("outline"))
-        dim.setAlpha(120)
+        dim = theme.rgba("outline", 0.42)
+        err = QColor(theme.C("error"))
 
         for row in range(rows):
             for col in range(7):
@@ -136,40 +162,34 @@ class CalendarWidget(PixelWidget):
                     d = date(self._month.year, self._month.month, dnum)
                     holiday = is_ru_holiday(d)
                     weekend = col >= 5
+                    cc = cell.center()
                     if d == today:
-                        r = min(cell.width(), cell.height()) * 0.38
-                        c = cell.center()
-                        p.setBrush(QColor(theme.C("primary")))
+                        # сегодня — акцентный круг с мягким ореолом
+                        r = min(cell.width(), cell.height()) * 0.36
                         p.setPen(Qt.NoPen)
-                        p.drawEllipse(QPointF(c.x(), c.y()), r, r)
+                        p.setBrush(theme.rgba("primary", 0.16))
+                        p.drawEllipse(cc, r * 1.22, r * 1.22)
+                        p.setBrush(QColor(theme.C("primary")))
+                        p.drawEllipse(cc, r, r)
                         p.setFont(f_day_b)
                         p.setPen(QColor(theme.C("on_primary")))
                     else:
-                        cc = cell.center()
-                        if weekend:
-                            # мягкая красная подложка под выходным
-                            p.setPen(Qt.NoPen)
-                            wc = QColor(theme.C("error"))
-                            wc.setAlpha(38)
-                            p.setBrush(wc)
-                            rr = min(cell.width(), cell.height()) * 0.40
-                            p.drawEllipse(QPointF(cc.x(), cc.y()), rr, rr)
-                        else:
-                            p.setBrush(Qt.NoBrush)
-                        p.setFont(f_day_b if holiday else f_day)
-                        if holiday or weekend:
-                            p.setPen(QColor(theme.C("error")))
+                        p.setFont(f_day_m if weekend and not holiday else
+                                  (f_day_b if holiday else f_day))
+                        if holiday:
+                            p.setPen(err)
+                        elif weekend:
+                            p.setPen(theme.rgba("error", 0.95))
                         else:
                             p.setPen(QColor(theme.C("on_surface")))
                     p.drawText(cell, int(Qt.AlignCenter), str(dnum))
                     if d != today and holiday:
                         # точка-маркер праздника под числом
-                        cc = cell.center()
                         p.setPen(Qt.NoPen)
-                        p.setBrush(QColor(theme.C("error")))
-                        dot_y = cc.y() + min(cell.width(), cell.height()) * 0.30
+                        p.setBrush(err)
+                        dot_y = cc.y() + min(cell.width(), cell.height()) * 0.33
                         p.drawEllipse(QPointF(cc.x(), dot_y),
-                                      1.7 * self.s, 1.7 * self.s)
+                                      1.8 * self.s, 1.8 * self.s)
                 else:
                     n = days_prev + dnum if dnum < 1 else dnum - days_in
                     p.setFont(f_day)
@@ -189,6 +209,22 @@ class CalendarWidget(PixelWidget):
                 self.update()
                 return
         super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e) -> None:
+        if not (e.buttons() & Qt.LeftButton):
+            pos = e.position().toPoint()
+            h = ("next" if self._next_rect.contains(pos)
+                 else "prev" if self._prev_rect.contains(pos) else None)
+            if h != self._hover:
+                self._hover = h
+                self.update()
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e) -> None:
+        if self._hover is not None:
+            self._hover = None
+            self.update()
+        super().leaveEvent(e)
 
     def hover_cursor(self, pos):
         if self._next_rect.contains(pos) or self._prev_rect.contains(pos):

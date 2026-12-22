@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics,
+                           QLinearGradient, QPainter, QPainterPath, QPen,
+                           QRadialGradient)
 from PySide6.QtWidgets import QApplication, QFrame, QMenu
 
 from .. import config, layout, theme
 from .. import i18n
+from ..menu_style import polish_menu
+from .guides import clear_guides, show_guides
 
 FONT_FAMILY = "Segoe UI" if os.name == "nt" else None
 
@@ -48,6 +52,8 @@ class PixelWidget(QFrame):
         self._drag_offset: QPoint | None = None
         self._resize_mode = False
         self._moved = False
+        self._active = False        # карточку тащат или растягивают
+        self._hover_grip = False    # курсор над уголком-ручкой
 
     # ------------------------------------------------------------------ #
     #  Геометрия и масштаб
@@ -63,11 +69,13 @@ class PixelWidget(QFrame):
     def radius(self) -> float:
         return 26.0 * self.s
 
-    def f(self, px: float, weight: QFont.Weight = QFont.DemiBold) -> QFont:
+    def f(self, px: float, weight: QFont.Weight = QFont.DemiBold,
+          family: str | None = None) -> QFont:
         """Шрифт заданного размера. Вызывающий код УЖЕ умножает на
         масштаб (N * s) — второго умножения здесь быть не должно,
         иначе шрифты растут квадратично (s²) и вылезают за карточку."""
-        font = QFont(FONT_FAMILY) if FONT_FAMILY else QFont()
+        fam = family or FONT_FAMILY
+        font = QFont(fam) if fam else QFont()
         font.setPixelSize(max(7, int(round(px))))
         font.setWeight(weight)
         return font
@@ -153,10 +161,39 @@ class PixelWidget(QFrame):
         self.update()
 
     def hide_me(self) -> None:
+        clear_guides()
         self.cfg["enabled"] = False
         self.persist()
         self.disabled.emit(self.key)
         self.close()
+
+    # ------------------------------------------------------------------ #
+    #  Привязка к сетке и другим виджетам
+    # ------------------------------------------------------------------ #
+    def _snap_settings(self) -> tuple[bool, int]:
+        sc = self.app_cfg.get("snap") or {}
+        try:
+            step = int(sc.get("step", layout.DEFAULT_SNAP_STEP) or layout.DEFAULT_SNAP_STEP)
+        except Exception:
+            step = layout.DEFAULT_SNAP_STEP
+        return bool(sc.get("enabled", True)), max(2, step)
+
+    def _snap_others(self) -> list:
+        """Прямоугольники остальных видимых виджетов рабочего стола."""
+        out = []
+        for w in QApplication.topLevelWidgets():
+            if w is self or not isinstance(w, PixelWidget):
+                continue
+            if w.isVisible():
+                out.append(w.rect_tuple())
+        return out
+
+    @staticmethod
+    def _apply_snap_guides(vertical, horizontal) -> None:
+        if vertical or horizontal:
+            show_guides(vertical, horizontal)
+        else:
+            clear_guides()
 
     # ------------------------------------------------------------------ #
     #  Мышь: drag, resize, курсоры
@@ -181,21 +218,47 @@ class PixelWidget(QFrame):
                 if not self.cfg.get("on_top", True):
                     self.raise_()
             self._moved = False
+            self._active = True
+            self.update()
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e) -> None:
         pos = e.position().toPoint()
         buttons = e.buttons()
         if self._resize_mode and (buttons & Qt.LeftButton):
-            nw = max(self.minimumWidth(), pos.x() + int(14 * self.s))
-            nh = max(self.minimumHeight(), pos.y() + int(14 * self.s))
+            raw_w = max(self.minimumWidth(), pos.x() + int(14 * self.s))
+            raw_h = max(self.minimumHeight(), pos.y() + int(14 * self.s))
+            snap_on, step = self._snap_settings()
+            if snap_on:
+                nw, nh, vg, hg = layout.snap_resize(
+                    self.x(), self.y(), raw_w, raw_h, self._snap_others(),
+                    self.screen_areas(), step=step,
+                    min_w=self.minimumWidth(), min_h=self.minimumHeight())
+                self._apply_snap_guides(vg, hg)
+            else:
+                nw, nh = raw_w, raw_h
+                clear_guides()
             self.resize(nw, nh)
             self._moved = True
         elif self._drag_offset is not None and (buttons & Qt.LeftButton):
-            self.move(e.globalPosition().toPoint() - self._drag_offset)
+            raw = e.globalPosition().toPoint() - self._drag_offset
+            snap_on, step = self._snap_settings()
+            if snap_on:
+                nx, ny, vg, hg = layout.snap_move(
+                    raw.x(), raw.y(), self.width(), self.height(),
+                    self._snap_others(), self.screen_areas(), step=step)
+                self.move(nx, ny)
+                self._apply_snap_guides(vg, hg)
+            else:
+                self.move(raw)
+                clear_guides()
             self._moved = True
         else:
-            if self._grip_rect().contains(pos):
+            in_grip = self._grip_rect().contains(pos)
+            if in_grip != self._hover_grip:
+                self._hover_grip = in_grip
+                self.update()
+            if in_grip:
                 self.setCursor(Qt.SizeFDiagCursor)
             else:
                 cur = self.hover_cursor(pos)
@@ -203,13 +266,23 @@ class PixelWidget(QFrame):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e) -> None:
+        clear_guides()
         if self._moved:
             self.ensure_on_screen()
             self.persist()
         self._drag_offset = None
         self._resize_mode = False
         self._moved = False
+        if self._active:
+            self._active = False
+            self.update()
         super().mouseReleaseEvent(e)
+
+    def leaveEvent(self, e) -> None:
+        if self._hover_grip:
+            self._hover_grip = False
+            self.update()
+        super().leaveEvent(e)
 
     def wheelEvent(self, e) -> None:
         if e.modifiers() & Qt.ControlModifier:
@@ -220,16 +293,13 @@ class PixelWidget(QFrame):
             super().wheelEvent(e)
 
     def closeEvent(self, e) -> None:
+        clear_guides()
         self.persist()
         super().closeEvent(e)
 
     # ------------------------------------------------------------------ #
     #  Контекстное меню
     # ------------------------------------------------------------------ #
-    @staticmethod
-    def _ck(on: bool, text: str) -> str:
-        return ("✓  " if on else "     ") + text
-
     def refresh(self) -> None:  # переопределяется в подклассах
         pass
 
@@ -249,19 +319,25 @@ class PixelWidget(QFrame):
         a_ver.setEnabled(False)
         menu.addSeparator()
 
-        a_top = menu.addAction(self._ck(bool(self.cfg.get("on_top", True)), i18n.t("on_top")))
+        a_top = menu.addAction(i18n.t("on_top"))
+        a_top.setCheckable(True)
+        a_top.setChecked(bool(self.cfg.get("on_top", True)))
         a_top.setData("top")
 
         m_op = menu.addMenu(i18n.t("opacity"))
         for pct in OPACITY_PRESETS:
             on = abs(float(self.cfg.get("opacity", 0.96)) * 100 - pct) < 3
-            act = m_op.addAction(self._ck(on, f"{pct}%"))
+            act = m_op.addAction(f"{pct}%")
+            act.setCheckable(True)
+            act.setChecked(on)
             act.setData(("op", pct))
 
         m_sc = menu.addMenu(i18n.t("zoom"))
         for pct in SCALE_PRESETS:
             on = abs(self.s * 100 - pct) < 4
-            act = m_sc.addAction(self._ck(on, f"{pct}%"))
+            act = m_sc.addAction(f"{pct}%")
+            act.setCheckable(True)
+            act.setChecked(on)
             act.setData(("sc", pct))
 
         # Пункт появляется только если карточка почти улетела за экран —
@@ -278,7 +354,7 @@ class PixelWidget(QFrame):
         menu.addSeparator()
         a_hide = menu.addAction(i18n.t("hide_widget"))
         a_hide.setData("hide")
-        return menu
+        return polish_menu(menu)
 
     def contextMenuEvent(self, e) -> None:
         menu = self.build_context_menu()
@@ -299,6 +375,8 @@ class PixelWidget(QFrame):
             kind, val = data
             if kind == "op":
                 self.cfg["opacity"] = val / 100.0
+                # прозрачность стала индивидуальной — общая больше не «общая»
+                self.app_cfg["opacity_all"] = None
                 self.update()
                 self.persist()
             elif kind == "sc":
@@ -309,17 +387,145 @@ class PixelWidget(QFrame):
     # ------------------------------------------------------------------ #
     #  Отрисовка карточки
     # ------------------------------------------------------------------ #
+    def card_alpha(self) -> float:
+        """Прозрачность карточки 0.15..1.0 из настроек виджета."""
+        return max(0.15, min(1.0, float(self.cfg.get("opacity", 0.96))))
+
+    def _paint_aurora_bg(self, p: QPainter, rect: QRectF,
+                         radius: float) -> None:
+        """Стиль Aurora glass: цветные размытые пятна-«сияние» темы,
+        лёгкий блик стекла и светящаяся обводка."""
+        dark = theme.is_dark()
+        w, h = rect.width(), rect.height()
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+
+        p.save()
+        p.setClipPath(path)
+        p.setOpacity(self.card_alpha())
+
+        # полупрозрачная основа
+        base = QLinearGradient(rect.left(), rect.top(),
+                               rect.right(), rect.bottom())
+        base.setColorAt(0.0, theme.mix("surface", "on_surface",
+                                       0.03 if dark else 0.015))
+        base.setColorAt(1.0, QColor(theme.C("surface")))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(base))
+        p.drawRect(rect)
+
+        # «сияние»: три мягких цветовых облака из палитры темы.
+        # В тёмной теме они компактнее и ярче (уголки светятся, середина
+        # остаётся глубокой), в светлой — шире и пастельнее.
+        if dark:
+            blobs = (
+                ("primary",   0.00, 0.00, max(w * 0.58, h * 0.80), 0.54),
+                ("secondary", 1.00, 0.04, max(w * 0.44, h * 0.62), 0.38),
+                ("tertiary",  0.84, 1.02, max(w * 0.44, h * 0.62), 0.32),
+            )
+        else:
+            blobs = (
+                ("primary",   0.04, 0.00, max(w * 0.68, h * 1.05), 0.34),
+                ("secondary", 1.02, 0.10, max(w * 0.52, h * 0.85), 0.24),
+                ("tertiary",  0.74, 1.06, max(w * 0.55, h * 0.85), 0.19),
+            )
+        for key, fx, fy, rad, a0 in blobs:
+            cx = rect.left() + w * fx
+            cy = rect.top() + h * fy
+            col = QColor(theme.C(key))
+            g = QRadialGradient(cx, cy, max(1.0, rad))
+            c0 = QColor(col)
+            c0.setAlphaF(a0)
+            cm = QColor(col)
+            cm.setAlphaF(a0 * 0.42)
+            c1 = QColor(col)
+            c1.setAlphaF(0.0)
+            g.setColorAt(0.0, c0)
+            g.setColorAt(0.5, cm)
+            g.setColorAt(1.0, c1)
+            p.setBrush(QBrush(g))
+            p.drawRect(rect)
+
+        # блик стекла в верхней части карточки
+        sheen = QLinearGradient(rect.left(), rect.top(),
+                                rect.left() + w * 0.55,
+                                rect.top() + h * 0.75)
+        hi = QColor(255, 255, 255, int(255 * (0.075 if dark else 0.34)))
+        lo = QColor(255, 255, 255, 0)
+        sheen.setColorAt(0.0, hi)
+        sheen.setColorAt(1.0, lo)
+        p.setBrush(QBrush(sheen))
+        p.drawRect(rect)
+        p.restore()
+
+        # светящаяся обводка-стекло
+        if self._active:
+            pen = QPen(theme.rgba("primary", 0.85), 1.8)
+        else:
+            bg = QLinearGradient(rect.left(), rect.top(),
+                                 rect.right(), rect.bottom())
+            if dark:
+                c1 = theme.mix("on_surface", "primary", 0.40)
+                c1.setAlphaF(0.34)
+                c2 = theme.rgba("on_surface", 0.05)
+            else:
+                c1 = theme.rgba("primary", 0.45)
+                c2 = theme.rgba("on_surface", 0.07)
+            bg.setColorAt(0.0, c1)
+            bg.setColorAt(0.45, theme.rgba("on_surface", 0.09 if dark else 0.08))
+            bg.setColorAt(1.0, c2)
+            pen = QPen(QBrush(bg), 1.0)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(rect, radius, radius)
+
+    def paint_card_bg(self, p: QPainter, rect: QRectF, radius: float) -> None:
+        """Фон карточки в выбранном стиле темы (Aurora glass / Material).
+
+        Пока карточку тащат или растягивают — обводка подсвечивается.
+        """
+        if theme.style() == "aurora":
+            self._paint_aurora_bg(p, rect, radius)
+            return
+        dark = theme.is_dark()
+        alpha = self.card_alpha()
+        top = theme.mix("surface", "primary", 0.11 if dark else 0.06)
+        mid = QColor(theme.C("surface"))
+        top.setAlphaF(alpha)
+        mid.setAlphaF(alpha)
+        grad = QLinearGradient(rect.left(), rect.top(),
+                               rect.left() + rect.width() * 0.25, rect.bottom())
+        grad.setColorAt(0.0, top)
+        grad.setColorAt(0.55, mid)
+        grad.setColorAt(1.0, mid)
+        if self._active:
+            pen = QPen(theme.rgba("primary", 0.65), 1.6)
+        else:
+            pen = QPen(theme.rgba("on_surface", 0.09 if dark else 0.08), 1.0)
+        p.setPen(pen)
+        p.setBrush(QBrush(grad))
+        p.drawRoundedRect(rect, radius, radius)
+
+    def _paint_grip(self, p: QPainter) -> None:
+        """Неброская ручка изменения размера в правом нижнем углу."""
+        if not self._hover_grip or self._active:
+            return
+        s = self.s
+        w, h = self.width(), self.height()
+        pen = QPen(theme.rgba("on_surface_variant", 0.55), max(1.3, 1.5 * s))
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(w - 20 * s, h - 11 * s), QPointF(w - 11 * s, h - 20 * s))
+        p.drawLine(QPointF(w - 14 * s, h - 10 * s), QPointF(w - 10 * s, h - 14 * s))
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
-        bg = QColor(theme.C("surface"))
-        bg.setAlphaF(max(0.15, min(1.0, float(self.cfg.get("opacity", 0.96)))))
-        p.setPen(Qt.NoPen)
-        p.setBrush(bg)
         rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-        p.drawRoundedRect(rect, self.radius(), self.radius())
+        self.paint_card_bg(p, rect, self.radius())
         self.paint_content(p)
+        self._paint_grip(p)
 
     def paint_content(self, p: QPainter) -> None:
         """Переопределяется в подклассах — рисует содержимое карточки."""

@@ -202,3 +202,143 @@ def stamp() -> str:
 def clean_name(name: str, limit: int = 40) -> str:
     """Имя профиля: без ведущих/хвостовых пробелов, не длиннее limit."""
     return " ".join((name or "").split())[:limit]
+
+
+# ---------------------------------------------------------------------- #
+#  Привязка при перетаскивании и растягивании: сетка + умные направляющие
+# ---------------------------------------------------------------------- #
+SNAP_DIST = 10     # радиус притяжения к краям других виджетов и экрана, px
+SNAP_STEPS = (10, 20, 40)
+DEFAULT_SNAP_STEP = 20
+
+
+def _v_targets(others: list, areas: list) -> list:
+    """Вертикальные линии-цели (координата X, приоритет): края и центры
+    других виджетов (приоритет 0), центры (1) и края (2) экранов."""
+    out = []
+    for (x, _y, w, _h) in others:
+        out.append((float(x), 0))
+        out.append((float(x + w), 0))
+        out.append((x + w / 2.0, 1))
+    for (ax, _ay, aw, _ah) in areas:
+        out.append((float(ax), 2))
+        out.append((float(ax + aw), 2))
+        out.append((ax + aw / 2.0, 1))
+    return out
+
+
+def _h_targets(others: list, areas: list) -> list:
+    """Горизонтальные линии-цели (координата Y, приоритет)."""
+    out = []
+    for (_x, y, _w, h) in others:
+        out.append((float(y), 0))
+        out.append((float(y + h), 0))
+        out.append((y + h / 2.0, 1))
+    for (_ax, ay, _aw, ah) in areas:
+        out.append((float(ay), 2))
+        out.append((float(ay + ah), 2))
+        out.append((ay + ah / 2.0, 1))
+    return out
+
+
+def _best_delta(pos: float, size: float, targets: list,
+                dist: float) -> float | None:
+    """Лучшее смещение, чтобы левый край, правый край или центр окна
+    совпал с одной из целей (не дальше dist)."""
+    best = None
+    for cand in (pos, pos + size, pos + size / 2.0):
+        for coord, prio in targets:
+            delta = coord - cand
+            ad = abs(delta)
+            if ad <= dist:
+                key = (round(ad, 4), prio)
+                if best is None or key < best[0]:
+                    best = (key, delta)
+    return None if best is None else best[1]
+
+
+def _guides(pos: float, size: float, targets: list,
+            tol: float = 0.75) -> list:
+    """Координаты всех линий-целей, с которыми совпал край или центр окна."""
+    lines = set()
+    for cand in (pos, pos + size, pos + size / 2.0):
+        for coord, _prio in targets:
+            if abs(coord - cand) <= tol:
+                lines.add(round(float(coord), 1))
+    return sorted(lines)
+
+
+def _grid(v: float, step: int) -> float:
+    if not step or step <= 1:
+        return v
+    return round(v / step) * step
+
+
+def snap_move(x: float, y: float, w: float, h: float, others: list,
+              areas: list, step: int = DEFAULT_SNAP_STEP,
+              dist: float = SNAP_DIST) -> tuple:
+    """Привязка перетаскиваемого окна.
+
+    Сначала окно притягивается к краям/центрам других виджетов и экрана
+    (если они ближе dist), иначе — к узлам сетки с шагом step.
+    Возвращает (x, y, vertical_guides, horizontal_guides).
+    """
+    vt, ht = _v_targets(others, areas), _h_targets(others, areas)
+    dx = _best_delta(x, w, vt, dist)
+    if dx is None:
+        nx, vg = _grid(x, step), []
+    else:
+        nx = x + dx
+        vg = _guides(nx, w, vt)
+    dy = _best_delta(y, h, ht, dist)
+    if dy is None:
+        ny, hg = _grid(y, step), []
+    else:
+        ny = y + dy
+        hg = _guides(ny, h, ht)
+    return int(round(nx)), int(round(ny)), vg, hg
+
+
+def _snap_edge(edge: float, targets: list, step: int,
+               dist: float) -> tuple:
+    """Привязка одного края (правого/нижнего) при растягивании."""
+    best = None
+    for coord, prio in targets:
+        delta = coord - edge
+        ad = abs(delta)
+        if ad <= dist:
+            key = (round(ad, 4), prio)
+            if best is None or key < best[0]:
+                best = (key, coord)
+    if best is not None:
+        return best[1], [round(float(best[1]), 1)]
+    return _grid(edge, step), []
+
+
+def snap_resize(x: float, y: float, w: float, h: float, others: list,
+                areas: list, step: int = DEFAULT_SNAP_STEP,
+                min_w: float = 0, min_h: float = 0,
+                dist: float = SNAP_DIST) -> tuple:
+    """Привязка правого и нижнего краёв при растягивании за угол.
+
+    Возвращает (new_w, new_h, vertical_guides, horizontal_guides).
+    """
+    vt, ht = _v_targets(others, areas), _h_targets(others, areas)
+    right, vg = _snap_edge(x + w, vt, step, dist)
+    bottom, hg = _snap_edge(y + h, ht, step, dist)
+    nw = max(min_w, right - x)
+    nh = max(min_h, bottom - y)
+    return int(round(nw)), int(round(nh)), vg, hg
+
+
+def snap_rect_to_grid(x: int, y: int, w: int, h: int,
+                      step: int) -> tuple:
+    """Ставит левый/верхний и правый/нижний края на узлы сетки."""
+    if not step or step <= 1:
+        return x, y, w, h
+    x2 = round(x / step) * step
+    y2 = round(y / step) * step
+    r2 = round((x + w) / step) * step
+    b2 = round((y + h) / step) * step
+    return (int(x2), int(y2), int(max(step, r2 - x2)),
+            int(max(step, b2 - y2)))
